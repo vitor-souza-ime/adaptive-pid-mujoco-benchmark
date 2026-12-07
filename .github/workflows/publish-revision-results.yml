@@ -1,0 +1,59 @@
+name: Publish revised experiment outputs
+
+on:
+  workflow_run:
+    workflows:
+      - Editorial revision experiments
+    types:
+      - completed
+    branches:
+      - editorial-revision-2026
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the experiment branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 0
+
+      - name: Ensure this is still the latest code commit
+        id: guard
+        shell: bash
+        run: |
+          BRANCH="${{ github.event.workflow_run.head_branch }}"
+          git fetch origin "${BRANCH}"
+          CURRENT_SHA="$(git rev-parse "origin/${BRANCH}")"
+          RUN_SHA="${{ github.event.workflow_run.head_sha }}"
+          if [ "${CURRENT_SHA}" = "${RUN_SHA}" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping stale run ${RUN_SHA}; branch is now at ${CURRENT_SHA}."
+          fi
+
+      - name: Download experiment artifact
+        if: steps.guard.outputs.skip == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: pid-benchmark-revision-results
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: results_revision
+
+      - name: Commit reproducible results to the experiment branch
+        if: steps.guard.outputs.skip == 'false'
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add results_revision
+          git commit -m "Add revised PID benchmark results"
+          git push origin HEAD:"${{ github.event.workflow_run.head_branch }}"
