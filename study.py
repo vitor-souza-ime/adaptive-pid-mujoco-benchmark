@@ -35,7 +35,9 @@ JOINT_NAMES = ("J1", "J2", "J3")
 KP_CAP_MULTIPLIERS = (1.5, 2.0, 2.5, 3.0)
 INTEGRAL_LIMIT_MARGIN = 1.10
 
-# Heuristic adaptation settings. These are engineering choices, not stability gains.
+# Heuristic adaptation settings inherited from the benchmark's initial controller design.
+# They are engineering heuristics, not values derived from a Lyapunov law or optimizer.
+# Their local influence is assessed by the paired one-factor-at-a-time sensitivity study.
 ADAPTATION_DEFAULTS = {
     "error_threshold_rad": 0.015,
     "kp_step_gain": 0.012,
