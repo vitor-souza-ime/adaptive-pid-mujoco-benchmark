@@ -8,7 +8,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from model import robot_xml
-from study import GEAR, TORQUE_LIMIT, desired_ee_xyz, simulate
+from study import (GEAR, TORQUE_LIMIT, INTEGRAL_LIMIT, KI0, KP0,
+                   PAYLOAD_MISMATCH_TORQUE_NM, desired_ee_xyz, simulate)
 
 
 def test_forward_kinematics_against_mujoco():
@@ -39,3 +40,32 @@ def test_paired_replicates_are_deterministic_and_bounded():
     assert np.max(np.abs(trace1["torque"]), axis=0).shape == (3,)
     assert np.all(np.abs(trace1["torque"]) <= TORQUE_LIMIT + 1e-10)
     assert row1["finite"] == 1
+
+
+
+def test_integral_bounds_cover_payload_gravity_mismatch():
+    available_integral_torque = INTEGRAL_LIMIT[1:] * KI0[1:]
+    required_torque_with_margin = 1.10 * np.abs(PAYLOAD_MISMATCH_TORQUE_NM[1:])
+    assert np.all(available_integral_torque >= required_torque_with_margin - 1e-10)
+
+
+def test_fixed_equivalent_gain_baseline_remains_fixed():
+    kp = 2.5 * KP0
+    kd = 1.5 * np.array([2.0, 2.3, 1.2])
+    row, _ = simulate(
+        "payload", "fixed_equivalent_gain", 5, 12.0,
+        fixed_gains=(kp, kd))
+    assert row["adaptation_events"] == 0
+    np.testing.assert_allclose(
+        [row["final_kp_j1"], row["final_kp_j2"], row["final_kp_j3"]], kp)
+    np.testing.assert_allclose(
+        [row["final_kd_j1"], row["final_kd_j2"], row["final_kd_j3"]], kd)
+
+
+def test_adaptive_kp_respects_sensitivity_cap():
+    row, _ = simulate(
+        "payload", "adaptive_gravity", 6, 12.0,
+        kp_cap_multiplier=1.5)
+    final_kp = np.array([
+        row["final_kp_j1"], row["final_kp_j2"], row["final_kp_j3"]])
+    assert np.all(final_kp <= 1.5 * KP0 + 1e-10)
