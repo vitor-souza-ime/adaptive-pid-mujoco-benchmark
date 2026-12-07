@@ -329,7 +329,8 @@ def supplementary_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
     selected_scenarios = ("payload", "disturbance", "combined")
     selected_controllers = ("fixed_gravity", "adaptive_gravity", "fixed_equivalent_gain")
     metric_names = ("joint_mae", "joint_p95", "joint_max_abs",
-                    "effort_integral_Nm2s", "saturation_fraction")
+                    "effort_integral_Nm2s", "saturation_fraction",
+                    "joint_limit_fraction")
     rows = []
     for scenario in selected_scenarios:
         for controller in selected_controllers:
