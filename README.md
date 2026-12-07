@@ -38,6 +38,8 @@ The J2 and J3 limits are derived from the MuJoCo gravity-bias difference at the 
 
 The adaptation rule is explicitly parameterized so that its heuristic design choices can be tested independently. The one-factor-at-a-time sweep changes each parameter to a lower and a higher value while holding the remaining settings at their baseline values. Each alternative is evaluated in the payload-mismatch and combined-stress scenarios with the same 20 seeds as the main A1 runs, allowing paired seed-level comparisons.
 
+Parameter provenance: the baseline values are engineering heuristics established in the benchmark's initial controller implementation, not values derived from a Lyapunov design, a cited adaptive-control law, parameter identification, or optimization against the evaluation seeds. The 0.015 rad threshold is an operational error deadband; the 0.012 Kp coefficient gives a bounded proportional update (at most 3.6% per event because the normalized error factor is clipped at 3); the 5% criterion avoids updates when the error is already declining materially; eight sign reversals in 100 samples is a heuristic oscillation flag; and the 1.5% Kd increment is a small damping adjustment. The 2.5× Kp and 2× Kd caps constrain gain growth. The lower and higher sensitivity levels bracket these defaults for local screening; they are not claimed to be optimal.
+
 | Parameter | Baseline | Lower | Higher |
 | --- | ---: | ---: | ---: |
 | Error threshold (rad) | 0.015 | 0.012 | 0.018 |
