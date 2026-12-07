@@ -23,7 +23,8 @@ import pandas as pd
 from model import robot_xml
 
 
-CONTROLLERS = ("fixed_no_gravity", "fixed_gravity", "adaptive_no_gravity", "adaptive_gravity")
+CONTROLLERS = ("fixed_no_gravity", "fixed_gravity", "adaptive_no_gravity",
+               "adaptive_gravity", "fixed_equivalent_gain")
 SCENARIOS = ("nominal", "fast", "payload", "disturbance", "combined")
 GEAR = np.array([20.0, 20.0, 10.0])
 TORQUE_LIMIT = np.array([6.0, 6.0, 3.0])  # joint-space N m, NOT motor ctrl units
@@ -31,6 +32,37 @@ KP0 = np.array([12.0, 14.0, 8.0])
 KI0 = np.array([0.6, 0.6, 0.35])
 KD0 = np.array([2.0, 2.3, 1.2])
 JOINT_NAMES = ("J1", "J2", "J3")
+KP_CAP_MULTIPLIERS = (1.5, 2.0, 2.5, 3.0)
+INTEGRAL_LIMIT_MARGIN = 1.10
+
+
+def payload_mismatch_torque() -> np.ndarray:
+    """Gravity-torque difference caused by increasing payload from 0.1 to 0.4 kg.
+
+    The horizontal configuration (q=[0, 0, 0]) maximizes the gravitational
+    moment arms of the two pitch joints in this planar arm.
+    """
+    nominal_model = mujoco.MjModel.from_xml_string(robot_xml(0.1))
+    loaded_model = mujoco.MjModel.from_xml_string(robot_xml(0.4))
+    nominal_data = mujoco.MjData(nominal_model)
+    loaded_data = mujoco.MjData(loaded_model)
+    for model, data in ((nominal_model, nominal_data), (loaded_model, loaded_data)):
+        data.qpos[:3] = 0.0
+        data.qvel[:3] = 0.0
+        data.qacc[:3] = 0.0
+        mujoco.mj_forward(model, data)
+    return loaded_data.qfrc_bias[:3].copy() - nominal_data.qfrc_bias[:3].copy()
+
+
+PAYLOAD_MISMATCH_TORQUE_NM = payload_mismatch_torque()
+# A 10% margin above the integral state needed to counter the payload-induced
+# gravity torque; J1 retains its original bound because the yaw axis has no
+# gravity moment in this model.
+INTEGRAL_LIMIT = np.array([
+    0.35,
+    INTEGRAL_LIMIT_MARGIN * abs(PAYLOAD_MISMATCH_TORQUE_NM[1]) / KI0[1],
+    INTEGRAL_LIMIT_MARGIN * abs(PAYLOAD_MISMATCH_TORQUE_NM[2]) / KI0[2],
+])
 
 
 @dataclass(frozen=True)
@@ -77,13 +109,17 @@ class JointPID:
     The update is a heuristic, not a Lyapunov stability guarantee.
     """
 
-    def __init__(self, model: mujoco.MjModel, adaptive: bool, gravity: bool):
+    def __init__(self, model: mujoco.MjModel, adaptive: bool, gravity: bool,
+                 fixed_kp: np.ndarray | None = None,
+                 fixed_kd: np.ndarray | None = None,
+                 kp_cap_multiplier: float = 2.5):
         self.model = model
         self.adaptive = adaptive
         self.gravity = gravity
-        self.kp = KP0.copy()
+        self.kp = KP0.copy() if fixed_kp is None else np.asarray(fixed_kp, dtype=float).copy()
         self.ki = KI0.copy()
-        self.kd = KD0.copy()
+        self.kd = KD0.copy() if fixed_kd is None else np.asarray(fixed_kd, dtype=float).copy()
+        self.kp_cap_multiplier = float(kp_cap_multiplier)
         self.integral = np.zeros(3)
         self.history = deque(maxlen=100)
         self.events = 0
@@ -109,7 +145,7 @@ class JointPID:
         vel_error = dref - dq
         gravity = self.gravity_torques(q)
         # Conditional integration suppresses wind-up during torque saturation.
-        integral_candidate = np.clip(self.integral + error * dt, -0.35, 0.35)
+        integral_candidate = np.clip(self.integral + error * dt, -INTEGRAL_LIMIT, INTEGRAL_LIMIT)
         candidate = (self.kp * error + self.ki * integral_candidate
                      + self.kd * vel_error + gravity)
         integrate = ~((candidate > TORQUE_LIMIT) & (error > 0) |
@@ -137,7 +173,7 @@ class JointPID:
         zero_crossings = np.sum(e[1:] * e[:-1] < 0, axis=0)
         oscillatory = (zero_crossings >= 8) & (recent > threshold)
         self.kd[oscillatory] *= 1.015
-        self.kp = np.clip(self.kp, KP0, 2.5 * KP0)
+        self.kp = np.clip(self.kp, KP0, self.kp_cap_multiplier * KP0)
         self.kd = np.clip(self.kd, KD0, 2.0 * KD0)
         self.events += 1
 
@@ -156,7 +192,8 @@ def disturbance_torque(t: float, enabled: bool, seed: int) -> np.ndarray:
 
 
 def simulate(name: str, controller_name: str, seed: int, duration: float = 16.0,
-             store_trace: bool = False):
+             store_trace: bool = False, fixed_gains=None,
+             kp_cap_multiplier: float = 2.5):
     s = scenario_spec(name)
     model = mujoco.MjModel.from_xml_string(robot_xml(s.mass))
     data = mujoco.MjData(model)
@@ -166,9 +203,17 @@ def simulate(name: str, controller_name: str, seed: int, duration: float = 16.0,
     data.qpos[:3] = initial_rng.uniform(-0.055, 0.055, size=3)
     mujoco.mj_forward(model, data)
     noise_rng = np.random.default_rng(200000 + seed)
-    adaptive = controller_name.startswith("adaptive")
-    gravity = controller_name.endswith("gravity") and "no_gravity" not in controller_name
-    pid = JointPID(model, adaptive, gravity)
+    if controller_name == "fixed_equivalent_gain":
+        if fixed_gains is None:
+            raise ValueError("fixed_gains=(Kp, Kd) is required for fixed_equivalent_gain")
+        adaptive, gravity = False, True
+        fixed_kp, fixed_kd = fixed_gains
+    else:
+        adaptive = controller_name.startswith("adaptive")
+        gravity = controller_name.endswith("gravity") and "no_gravity" not in controller_name
+        fixed_kp, fixed_kd = None, None
+    pid = JointPID(model, adaptive, gravity, fixed_kp=fixed_kp,
+                   fixed_kd=fixed_kd, kp_cap_multiplier=kp_cap_multiplier)
     dt = float(model.opt.timestep)
     total_steps = int(round(duration / dt))
     rec = {k: [] for k in ("time", "q", "ref", "joint_error", "ee_error",
@@ -231,6 +276,10 @@ def simulate(name: str, controller_name: str, seed: int, duration: float = 16.0,
         "kp_relative_change": float(np.mean(pid.kp / KP0 - 1.0)),
         "kd_relative_change": float(np.mean(pid.kd / KD0 - 1.0)),
         "adaptation_events": int(pid.events),
+        "final_kp_j1": float(pid.kp[0]), "final_kp_j2": float(pid.kp[1]),
+        "final_kp_j3": float(pid.kp[2]),
+        "final_kd_j1": float(pid.kd[0]), "final_kd_j2": float(pid.kd[1]),
+        "final_kd_j3": float(pid.kd[2]),
         "finite": int(np.isfinite(e).all() and np.isfinite(record["torque"]).all()),
     }
     for j in range(3):
@@ -238,29 +287,86 @@ def simulate(name: str, controller_name: str, seed: int, duration: float = 16.0,
     return row, record if store_trace else None
 
 
-def paired_summary(metrics: pd.DataFrame, baseline="fixed_gravity", treatment="adaptive_gravity") -> pd.DataFrame:
-    """Resample independent seed-level paired differences, never timesteps."""
+def paired_summary(metrics: pd.DataFrame) -> pd.DataFrame:
+    """Seed-level paired bootstrap for the three planned controller contrasts."""
+    comparisons = (
+        ("A1_vs_F1", "fixed_gravity", "adaptive_gravity"),
+        ("A1_vs_F2", "fixed_equivalent_gain", "adaptive_gravity"),
+        ("F2_vs_F1", "fixed_gravity", "fixed_equivalent_gain"),
+    )
     rows = []
-    for scenario in SCENARIOS:
-        df = metrics[metrics.scenario == scenario]
-        a = df[df.controller == baseline].set_index("seed")
-        b = df[df.controller == treatment].set_index("seed")
-        both = a.merge(b, left_index=True, right_index=True,
-                       suffixes=("_base", "_adapt"), how="inner")
-        for metric in ("joint_rmse", "ee_rmse_m", "effort_rms_Nm"):
-            vals_a = both[f"{metric}_base"].to_numpy()
-            vals_b = both[f"{metric}_adapt"].to_numpy()
-            improvements = 100 * (vals_a - vals_b) / np.maximum(vals_a, 1e-12)
-            avg = float(np.mean(improvements))
-            rng = np.random.default_rng(100 + len(scenario) + len(metric))
-            resamples = rng.choice(improvements, size=(10000, len(improvements)), replace=True)
+    for contrast, baseline, treatment in comparisons:
+        for scenario in SCENARIOS:
+            df = metrics[metrics.scenario == scenario]
+            a = df[df.controller == baseline].set_index("seed")
+            b = df[df.controller == treatment].set_index("seed")
+            both = a.merge(b, left_index=True, right_index=True,
+                           suffixes=("_base", "_treatment"), how="inner")
+            for metric in ("joint_rmse", "ee_rmse_m", "effort_rms_Nm"):
+                vals_a = both[f"{metric}_base"].to_numpy()
+                vals_b = both[f"{metric}_treatment"].to_numpy()
+                improvements = 100 * (vals_a - vals_b) / np.maximum(vals_a, 1e-12)
+                avg = float(np.mean(improvements))
+                seed_key = sum(ord(ch) for ch in contrast + scenario + metric)
+                rng = np.random.default_rng(100 + seed_key)
+                resamples = rng.choice(improvements, size=(10000, len(improvements)), replace=True)
+                means = np.mean(resamples, axis=1)
+                ci_low, ci_high = np.quantile(means, [0.025, 0.975])
+                rows.append({
+                    "contrast": contrast, "baseline": baseline, "treatment": treatment,
+                    "scenario": scenario, "metric": metric, "n_seed_pairs": len(improvements),
+                    "baseline_mean": float(np.mean(vals_a)),
+                    "treatment_mean": float(np.mean(vals_b)),
+                    "improvement_mean_pct": avg, "ci95_low_pct": float(ci_low),
+                    "ci95_high_pct": float(ci_high),
+                    "treatment_better_pairs": int(np.sum(improvements > 0)),
+                })
+    return pd.DataFrame(rows)
+
+
+def supplementary_metrics(metrics: pd.DataFrame) -> pd.DataFrame:
+    """Summaries of secondary metrics over independent seeds."""
+    selected_scenarios = ("payload", "disturbance", "combined")
+    selected_controllers = ("fixed_gravity", "adaptive_gravity", "fixed_equivalent_gain")
+    metric_names = ("joint_mae", "joint_p95", "joint_max_abs",
+                    "effort_integral_Nm2s", "saturation_fraction")
+    rows = []
+    for scenario in selected_scenarios:
+        for controller in selected_controllers:
+            subset = metrics[(metrics.scenario == scenario) &
+                             (metrics.controller == controller)]
+            for metric in metric_names:
+                values = subset[metric].to_numpy(dtype=float)
+                rows.append({
+                    "scenario": scenario, "controller": controller, "metric": metric,
+                    "n_seeds": len(values), "mean": float(np.mean(values)),
+                    "sd": float(np.std(values, ddof=1)),
+                    "min": float(np.min(values)), "max": float(np.max(values)),
+                })
+    return pd.DataFrame(rows)
+
+
+def sensitivity_summary(sensitivity: pd.DataFrame) -> pd.DataFrame:
+    """Seed-level bootstrap intervals for the Kp upper-bound sensitivity sweep."""
+    rows = []
+    for scenario in ("payload", "combined"):
+        for cap in KP_CAP_MULTIPLIERS:
+            subset = sensitivity[(sensitivity.scenario == scenario) &
+                                 (sensitivity.kp_cap_multiplier == cap)]
+            rmse = subset["joint_rmse"].to_numpy(dtype=float)
+            rng = np.random.default_rng(700 + int(cap * 100) + len(scenario))
+            resamples = rng.choice(rmse, size=(10000, len(rmse)), replace=True)
             means = np.mean(resamples, axis=1)
-            ci_low, ci_high = np.quantile(means, [0.025, 0.975])
-            rows.append({"scenario": scenario, "metric": metric, "n_seed_pairs": len(improvements),
-                         "baseline_mean": float(np.mean(vals_a)), "adaptive_mean": float(np.mean(vals_b)),
-                         "improvement_mean_pct": avg, "ci95_low_pct": float(ci_low),
-                         "ci95_high_pct": float(ci_high),
-                         "adaptive_better_pairs": int(np.sum(improvements > 0))})
+            lo, hi = np.quantile(means, [0.025, 0.975])
+            rows.append({
+                "scenario": scenario, "kp_cap_multiplier": cap, "n_seeds": len(rmse),
+                "joint_rmse_mean": float(np.mean(rmse)),
+                "joint_rmse_ci95_low": float(lo), "joint_rmse_ci95_high": float(hi),
+                "effort_rms_mean_Nm": float(subset.effort_rms_Nm.mean()),
+                "saturation_fraction_mean": float(subset.saturation_fraction.mean()),
+                "final_kp_j2_mean": float(subset.final_kp_j2.mean()),
+                "final_kp_j3_mean": float(subset.final_kp_j3.mean()),
+            })
     return pd.DataFrame(rows)
 
 
@@ -268,9 +374,11 @@ def make_figures(metrics: pd.DataFrame, paired: pd.DataFrame, traces: dict, dire
     directory.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
     colors = {"fixed_no_gravity": "#9ca3af", "fixed_gravity": "#34495e",
-              "adaptive_no_gravity": "#f39c12", "adaptive_gravity": "#15803d"}
+              "adaptive_no_gravity": "#f39c12", "adaptive_gravity": "#15803d",
+              "fixed_equivalent_gain": "#7c3aed"}
     labels = {"fixed_no_gravity": "PID fixo", "fixed_gravity": "PID fixo + G",
-              "adaptive_no_gravity": "PID adaptativo", "adaptive_gravity": "PID adaptativo + G"}
+              "adaptive_no_gravity": "PID adaptativo", "adaptive_gravity": "PID adaptativo + G",
+              "fixed_equivalent_gain": "PID fixo ganhos A1"}
     scenario_labels = ("nominal", "rápido", "carga", "perturbação", "combinado")
     # One figure per joint, physical tracking vs target for one representative seed.
     for scenario in ("nominal", "combined"):
@@ -278,7 +386,7 @@ def make_figures(metrics: pd.DataFrame, paired: pd.DataFrame, traces: dict, dire
         target = traces[(scenario, "fixed_gravity")]
         for j, ax in enumerate(axes):
             ax.plot(target["time"], target["ref"][:, j], "k--", lw=1.2, label="Referência")
-            for controller in ("fixed_gravity", "adaptive_gravity"):
+            for controller in ("fixed_gravity", "adaptive_gravity", "fixed_equivalent_gain"):
                 d = traces[(scenario, controller)]
                 ax.plot(d["time"], d["q"][:, j], color=colors[controller], lw=1,
                         label=labels[controller])
@@ -299,7 +407,8 @@ def make_figures(metrics: pd.DataFrame, paired: pd.DataFrame, traces: dict, dire
             m = np.array([metrics[(metrics.scenario == sc) & (metrics.controller == ctrl)][metric].mean() for sc in SCENARIOS])
             sd = np.array([metrics[(metrics.scenario == sc) & (metrics.controller == ctrl)][metric].std(ddof=1) for sc in SCENARIOS])
             n = max(1, metrics.seed.nunique())
-            ax.bar(x + (i-1.5)*.18, m, width=.175, label=labels[ctrl],
+            offset = (i - (len(CONTROLLERS) - 1) / 2) * .15
+            ax.bar(x + offset, m, width=.145, label=labels[ctrl],
                    color=colors[ctrl], alpha=.95, yerr=1.96*sd/np.sqrt(n), capsize=2)
         ax.set_xticks(x, scenario_labels)
         ax.set_ylabel(unit)
@@ -341,7 +450,7 @@ def make_figures(metrics: pd.DataFrame, paired: pd.DataFrame, traces: dict, dire
         fig.savefig(directory / f"{filename}.png", dpi=200)
         plt.close(fig)
     # An evidence-based summary chart for cross-scenario effects.
-    sub = paired[paired.metric == "joint_rmse"]
+    sub = paired[(paired.metric == "joint_rmse") & (paired.contrast == "A1_vs_F1")]
     fig, ax = plt.subplots(figsize=(8, 3.7))
     x = np.arange(len(sub))
     y = sub.improvement_mean_pct.to_numpy()
@@ -356,61 +465,148 @@ def make_figures(metrics: pd.DataFrame, paired: pd.DataFrame, traces: dict, dire
     plt.close(fig)
 
 
+def make_kp_sensitivity_figure(summary: pd.DataFrame, directory: Path):
+    fig, ax = plt.subplots(figsize=(7.8, 4.0))
+    for scenario, label in (("payload", "Carga"), ("combined", "Combinado")):
+        subset = summary[summary.scenario == scenario].sort_values("kp_cap_multiplier")
+        x = subset.kp_cap_multiplier.to_numpy(dtype=float)
+        y = subset.joint_rmse_mean.to_numpy(dtype=float)
+        lo = y - subset.joint_rmse_ci95_low.to_numpy(dtype=float)
+        hi = subset.joint_rmse_ci95_high.to_numpy(dtype=float) - y
+        ax.errorbar(x, y, yerr=np.vstack((lo, hi)), marker="o", capsize=3,
+                    linewidth=1.5, label=label)
+    ax.set_xlabel("Limite superior de Kp (múltiplo do ganho inicial)")
+    ax.set_ylabel("RMSE angular médio (rad)")
+    ax.set_xticks(KP_CAP_MULTIPLIERS)
+    ax.grid(alpha=.2)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(directory / "kp_cap_sensitivity.png", dpi=200)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--seeds", type=int, default=12)
+    parser.add_argument("--seeds", type=int, default=20,
+                        help="Independent evaluation seeds per controller/scenario.")
     parser.add_argument("--duration", type=float, default=16)
-    parser.add_argument("--output", type=Path, default=Path("results"))
+    parser.add_argument("--output", type=Path, default=Path("results_revision"))
+    parser.add_argument("--calibration-seeds", type=int, default=20)
+    parser.add_argument("--sensitivity-seeds", type=int, default=20)
     args = parser.parse_args()
-    if args.seeds < 2 or args.duration < 12:
-        parser.error("Use at least 2 independent seeds and duration >= 12 s")
+    if args.seeds < 2 or args.calibration_seeds < 2 or args.sensitivity_seeds < 2 or args.duration < 12:
+        parser.error("Use at least 2 seeds for each stage and duration >= 12 s")
+
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
+
+    # Calibrate F2 only on independent payload runs; evaluation seeds remain untouched.
+    print("Calibrating F2 from independent A1 payload runs ...", flush=True)
+    calibration_rows = []
+    calibration_seed_ids = [10000 + i for i in range(args.calibration_seeds)]
+    for seed in calibration_seed_ids:
+        row, _ = simulate("payload", "adaptive_gravity", seed, args.duration)
+        calibration_rows.append(row)
+    calibration = pd.DataFrame(calibration_rows)
+    calibration.to_csv(out / "calibration_runs.csv", index=False)
+    kp_f2 = np.median(calibration[
+        ["final_kp_j1", "final_kp_j2", "final_kp_j3"]].to_numpy(), axis=0)
+    kd_f2 = np.median(calibration[
+        ["final_kd_j1", "final_kd_j2", "final_kd_j3"]].to_numpy(), axis=0)
+    fixed_gains = (kp_f2, kd_f2)
+    print("F2 fixed gains:", "Kp =", kp_f2, "Kd =", kd_f2, flush=True)
+
+    # Main factorial evaluation: 5 controllers x 5 scenarios x N paired seeds.
     metrics = []
     traces = {}
     for scenario in SCENARIOS:
         print(f"Running {scenario} ...", flush=True)
         for seed in range(args.seeds):
             for controller in CONTROLLERS:
-                row, trace = simulate(scenario, controller, seed, args.duration, store_trace=(seed == 0))
+                kwargs = {"fixed_gains": fixed_gains} if controller == "fixed_equivalent_gain" else {}
+                row, trace = simulate(
+                    scenario, controller, seed, args.duration,
+                    store_trace=(seed == 0), **kwargs)
                 metrics.append(row)
                 if trace is not None:
                     traces[(scenario, controller)] = trace
-                    frame = pd.DataFrame({"time": trace["time"], "scenario": scenario,
-                                          "controller": controller, "seed": seed,
-                                          "q1": trace["q"][:,0], "q2": trace["q"][:,1], "q3": trace["q"][:,2],
-                                          "ref1": trace["ref"][:,0], "ref2": trace["ref"][:,1], "ref3": trace["ref"][:,2],
-                                          "err1": trace["joint_error"][:,0], "err2": trace["joint_error"][:,1],
-                                          "err3": trace["joint_error"][:,2], "ee_error_m": trace["ee_error"],
-                                          "torque1": trace["torque"][:,0], "torque2": trace["torque"][:,1],
-                                          "torque3": trace["torque"][:,2], "kp1": trace["kp"][:,0],
-                                          "kp2": trace["kp"][:,1], "kp3": trace["kp"][:,2],
-                                          "kd1": trace["kd"][:,0], "kd2": trace["kd"][:,1],
-                                          "kd3": trace["kd"][:,2], "saturated": trace["limit_hit"]})
+                    frame = pd.DataFrame({
+                        "time": trace["time"], "scenario": scenario,
+                        "controller": controller, "seed": seed,
+                        "q1": trace["q"][:, 0], "q2": trace["q"][:, 1], "q3": trace["q"][:, 2],
+                        "ref1": trace["ref"][:, 0], "ref2": trace["ref"][:, 1], "ref3": trace["ref"][:, 2],
+                        "err1": trace["joint_error"][:, 0], "err2": trace["joint_error"][:, 1],
+                        "err3": trace["joint_error"][:, 2], "ee_error_m": trace["ee_error"],
+                        "torque1": trace["torque"][:, 0], "torque2": trace["torque"][:, 1],
+                        "torque3": trace["torque"][:, 2], "kp1": trace["kp"][:, 0],
+                        "kp2": trace["kp"][:, 1], "kp3": trace["kp"][:, 2],
+                        "kd1": trace["kd"][:, 0], "kd2": trace["kd"][:, 1],
+                        "kd3": trace["kd"][:, 2], "saturated": trace["limit_hit"],
+                    })
                     frame.to_csv(out / f"trace_{scenario}_{controller}_seed0.csv", index=False)
+
     df = pd.DataFrame(metrics)
     df.to_csv(out / "trials.csv", index=False)
     paired = paired_summary(df)
     paired.to_csv(out / "paired_bootstrap.csv", index=False)
+    supplementary = supplementary_metrics(df)
+    supplementary.to_csv(out / "supplementary_metrics.csv", index=False)
+
+    # Sensitivity of the most influential adaptation bound (upper Kp multiplier).
+    sensitivity_rows = []
+    for scenario in ("payload", "combined"):
+        for cap in KP_CAP_MULTIPLIERS:
+            print(f"Kp-cap sensitivity: {scenario}, cap={cap:.1f}x ...", flush=True)
+            for seed in range(args.sensitivity_seeds):
+                row, _ = simulate(
+                    scenario, "adaptive_gravity", seed, args.duration,
+                    kp_cap_multiplier=cap)
+                row["kp_cap_multiplier"] = cap
+                sensitivity_rows.append(row)
+    sensitivity = pd.DataFrame(sensitivity_rows)
+    sensitivity.to_csv(out / "sensitivity_kp_cap.csv", index=False)
+    sens_summary = sensitivity_summary(sensitivity)
+    sens_summary.to_csv(out / "sensitivity_summary.csv", index=False)
+
     make_figures(df, paired, traces, out / "figures")
-    config = {"original_repository": "https://github.com/vitor-souza-ime/pidmujoco",
-              "source_commit": "055319e251a11f1042b974f8a897a6300fa2ed1d",
-              "engine": "MuJoCo", "mujoco_version": mujoco.__version__,
-              "python": platform.python_version(), "seeds": args.seeds,
-              "duration_s": args.duration, "timestep_s": 0.005, "log_stride": 10,
-              "scenarios": [scenario_spec(sc).__dict__ for sc in SCENARIOS],
-              "controllers": list(CONTROLLERS), "gear": GEAR.tolist(),
-              "joint_torque_limit_Nm": TORQUE_LIMIT.tolist(), "Kp_initial": KP0.tolist(),
-              "Ki_initial": KI0.tolist(), "Kd_initial": KD0.tolist(),
-              "adaptation_interval_steps": 50, "history_length_steps": 100,
-              "gravity_compensator_nominal_payload_kg": 0.1,
-              "payload_scenarios_mismatch_controller": True,
-              "bootstrap_resamples": 10000,
-              "causal_comparison": "paired independently seeded full trajectories, not initial versus final windows",
-              "stability_claim": "empirical only; no formal stability guarantee"}
+    make_kp_sensitivity_figure(sens_summary, out / "figures")
+
+    config = {
+        "original_repository": "https://github.com/vitor-souza-ime/pidmujoco",
+        "original_source_commit": "055319e251a11f1042b974f8a897a6300fa2ed1d",
+        "current_repository": "https://github.com/vitor-souza-ime/adaptive-pid-mujoco-benchmark",
+        "engine": "MuJoCo", "mujoco_version": mujoco.__version__,
+        "python": platform.python_version(), "seeds": args.seeds,
+        "duration_s": args.duration, "timestep_s": 0.005, "log_stride": 10,
+        "scenarios": [scenario_spec(sc).__dict__ for sc in SCENARIOS],
+        "controllers": list(CONTROLLERS), "gear": GEAR.tolist(),
+        "joint_torque_limit_Nm": TORQUE_LIMIT.tolist(),
+        "Kp_initial": KP0.tolist(), "Ki_initial": KI0.tolist(), "Kd_initial": KD0.tolist(),
+        "integral_limit_rad_s": INTEGRAL_LIMIT.tolist(),
+        "payload_mismatch_torque_at_horizontal_Nm": PAYLOAD_MISMATCH_TORQUE_NM.tolist(),
+        "integral_limit_margin": INTEGRAL_LIMIT_MARGIN,
+        "adaptation_interval_steps": 50, "history_length_steps": 100,
+        "gravity_compensator_nominal_payload_kg": 0.1,
+        "payload_scenarios_mismatch_controller": True,
+        "bootstrap_resamples": 10000,
+        "F2_calibration": {
+            "controller": "adaptive_gravity", "scenario": "payload",
+            "independent_seeds": calibration_seed_ids,
+            "Kp_median": kp_f2.tolist(), "Kd_median": kd_f2.tolist(),
+            "Ki": KI0.tolist(),
+        },
+        "Kp_cap_sensitivity_multipliers": list(KP_CAP_MULTIPLIERS),
+        "sensitivity_scenarios": ["payload", "combined"],
+        "sensitivity_seeds": args.sensitivity_seeds,
+        "causal_comparison": "paired independent full trajectories; F2 gains calibrated on separate seeds",
+        "stability_claim": "empirical only; no formal stability guarantee",
+    }
     (out / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    print("\nPaired adaptive vs fixed PID + G, positive indicates better:")
+
+    print("\nPaired contrasts for joint RMSE (positive = treatment has lower error):")
     print(paired[paired.metric == "joint_rmse"].to_string(index=False))
+    print("\nSensitivity summary:")
+    print(sens_summary.to_string(index=False))
     print("\nWrote", out.resolve(), flush=True)
 
 
