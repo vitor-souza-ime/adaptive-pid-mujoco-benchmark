@@ -1,38 +1,49 @@
-# 🤖 Adaptive PID MuJoCo Benchmark
+# Adaptive PID MuJoCo Benchmark
 
-Reproducible evaluation of fixed and bounded adaptive PID control for a three-degree-of-freedom robotic manipulator, with emphasis on payload uncertainty, external disturbances, gravity compensation, and tracking accuracy.
+Reproducible evaluation of fixed and bounded adaptive PID control for a three-degree-of-freedom robotic manipulator, with explicit control of payload uncertainty, external disturbances, actuator gearing, gravity compensation, and fixed-gain equivalence.
 
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-2374ab) ![Study](https://img.shields.io/badge/Simulations-400-15803d) ![Research](https://img.shields.io/badge/Research-reproducible-555555)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-2374ab) ![Study](https://img.shields.io/badge/Simulations-680-15803d) ![Research](https://img.shields.io/badge/Research-reproducible-555555)
 
-> ✅ **Repository status:** The experiment's implementation, automated tests, complete simulation-level CSV data, representative time-series traces, and eleven measured figures are available in this repository.
+> Repository status: the revised experiment, automated tests, complete simulation-level data, calibration runs, Kp-cap sensitivity results, representative traces, and generated figures are available in `results_revision/`.
 
-## 🔎 Research question
+## Research question
 
-Under identical initial conditions, actuator limits, and nominal gravity compensation, does bounded PID gain adaptation improve joint tracking when a robot experiences an unknown payload or external disturbances?
+When a manipulator experiences payload mismatch or external disturbances, does bounded PID gain adaptation improve tracking beyond (i) a conservative fixed PID and (ii) a fixed PID initialized with the terminal gains reached by the adaptive controller?
 
-Rather than comparing the beginning and end of a single trajectory, the benchmark uses **matched controllers and paired random seeds**, including cases where adaptation provides no measurable benefit.
+The benchmark uses paired seed-level comparisons. It distinguishes improvement over a conservative baseline from an improvement attributable specifically to online adaptation.
 
-## 🧪 Experimental design
+## Experimental design
 
-- **Robot:** spatial 3-DoF yaw–pitch–pitch arm in MuJoCo.
-- **Simulation:** 16 seconds per run, timestep 0.005 s (3,200 integration steps).
-- **Factorial design:** 4 controller variants × 5 scenarios × 20 paired seeds = **400 simulation runs**.
-- **Total physics steps:** 1,280,000.
-- **Actuation:** joint torque limits [6, 6, 3] N·m, implemented by converting desired joint torque into motor control units using gears [20, 20, 10].
-- **Nominal end-effector mass:** 0.10 kg; uncertain-payload condition: 0.40 kg. The controller's gravity model remains calibrated to 0.10 kg.
-- **Primary metric:** joint-space tracking RMSE over all three joints and all 3,200 time steps of each run.
-- **Uncertainty:** 95% *paired bootstrap* confidence intervals over the 20 seed-level comparisons (10,000 resamples).
+- Robot: spatial 3-DoF yaw–pitch–pitch arm in MuJoCo.
+- Simulation: 16 s per run, timestep 0.005 s (3,200 integration steps).
+- Main factorial study: 5 controllers × 5 scenarios × 20 paired seeds = 500 runs.
+- F2 calibration: 20 independent adaptive-payload runs using seeds 10000–10019.
+- Kp-cap sensitivity: 4 upper bounds (1.5×, 2.0×, 2.5×, 3.0×) × 2 scenarios × 20 seeds = 160 runs.
+- Total: 680 simulations and 2,176,000 integration steps.
+- Actuation: joint torque limits [6, 6, 3] N·m; desired joint torque is converted to motor control units using gears [20, 20, 10].
+- Nominal end-effector mass: 0.10 kg; uncertain-payload condition: 0.40 kg. The controller's gravity model remains calibrated to 0.10 kg.
+- Primary metric: joint-space RMSE over all three joints and all 3,200 time steps.
+- Uncertainty: 95% paired bootstrap confidence intervals over 20 independent seed-level comparisons (10,000 resamples).
+
+### Integral limits
+
+The original single integral-state clamp of ±0.35 rad·s was insufficient to counter the additional gravitational moment caused by the 0.30 kg payload increase. The revised per-joint limits are:
+
+`[0.35, 3.2373, 2.7748] rad·s`
+
+The J2 and J3 limits are derived from the MuJoCo gravity-bias difference at the horizontal configuration, divided by the corresponding Ki, with a 10% margin. The resulting payload-induced torque differences are approximately 1.7658 N·m and 0.8829 N·m.
 
 ### Controllers
 
 | ID | Controller | Gravity compensation | PID gains |
 | --- | --- | --- | --- |
-| F0 | Fixed PID | None | Constant |
-| F1 | Fixed PID | Nominal model | Constant |
+| F0 | Fixed PID | None | Initial gains |
+| F1 | Fixed PID | Nominal model | Initial gains |
 | A0 | Adaptive PID | None | Bounded updates |
 | A1 | Adaptive PID | Nominal model | Bounded updates |
+| F2 | Fixed PID | Nominal model | Median terminal gains of A1 |
 
-**Primary comparison:** A1 versus F1. Both use the same nominal gravity model, reference trajectories, initial PID gains, anti-windup, sensors, and torque constraints; only the bounded gain adaptation is different.
+F2 uses Kp = [12, 35, 20], Ki = [0.60, 0.60, 0.35], and Kd = [2.0, 2.3, 1.2]. These values are the component-wise medians of A1 terminal gains from 20 independent payload-calibration runs. F2 then keeps these gains fixed in the evaluation scenarios (seeds 0–19).
 
 ### Evaluation scenarios
 
@@ -44,57 +55,70 @@ Rather than comparing the beginning and end of a single trajectory, the benchmar
 | Disturbances | 1.0× | 0.10 kg | Yes | No |
 | Combined stress | 2.5× | 0.40 kg | Yes | Yes |
 
-The disturbance experiment applies joint torque pulses (−1.4 N·m on joint 2 during 5–7 s, and +0.75 N·m on joint 3 during 9–11 s), with controlled seed-level variation. The combined scenario also includes position noise (standard deviation 0.003 rad) and velocity noise (standard deviation 0.03 rad/s).
+The disturbance experiment applies torque pulses (−1.4 N·m on joint 2 during 5–7 s and +0.75 N·m on joint 3 during 9–11 s), with controlled seed-level variation up to ±9%. The combined scenario also includes position noise (standard deviation 0.003 rad) and velocity noise (standard deviation 0.03 rad/s).
 
-## 📊 Measured results
+## Measured results
 
-The following values come from the completed MuJoCo experiment. Positive improvements mean that adaptive PID **reduced** tracking error relative to fixed PID with the same gravity compensation.
+The values below come from the revised MuJoCo 4.0.1 experiment in `results_revision/`.
 
-| Scenario | Fixed PID + G RMSE (rad) | Adaptive PID + G RMSE (rad) | Mean improvement | 95% paired CI |
+| Scenario | F1 RMSE (rad) | A1 RMSE (rad) | F2 RMSE (rad) | A1 improvement vs F1 |
 | --- | ---: | ---: | ---: | ---: |
-| Nominal | 0.00742 | 0.00742 | 0.00% | [0.00%, 0.00%] |
-| Fast | 0.00757 | 0.00757 | 0.00% | [0.00%, 0.00%] |
-| **Payload mismatch** | **0.08324** | **0.04885** | **41.31%** | **[41.14%, 41.47%]** |
-| **Disturbances** | **0.02722** | **0.02475** | **9.09%** | **[8.94%, 9.23%]** |
-| **Combined stress** | **0.08628** | **0.05152** | **40.29%** | **[40.11%, 40.48%]** |
+| Nominal | 0.00742 | 0.00742 | 0.00562 | 0.00% |
+| Fast | 0.00757 | 0.00757 | 0.00574 | 0.00% |
+| Payload mismatch | 0.07026 | 0.04712 | 0.03498 | 32.94% |
+| Disturbances | 0.02722 | 0.02475 | 0.01229 | 9.09% |
+| Combined stress | 0.07424 | 0.04983 | 0.03649 | 32.88% |
 
-Adaptive PID matched the fixed-gravity baseline in the nominal and fast scenarios. Its benefit was conditional on persistent tracking error caused by payload mismatch and/or disturbances. Gravity compensation itself was also an important factor and is isolated by the F0/F1 and A0/A1 comparisons.
+F2 reduced RMSE relative to F1 by 24.18% (nominal), 24.08% (fast), 50.22% (payload mismatch), 54.86% (disturbances), and 50.85% (combined stress). F2 also achieved lower RMSE than A1 in all five scenarios.
 
-All 400 runs finished with finite recorded values; no joint-limit proximity events were observed in this defined simulation protocol. These statements are not hardware safety guarantees.
+The revised results therefore show that A1 improves over the conservative F1 baseline under persistent error, but the improvement is not uniquely attributable to online adaptation: a fixed controller using A1's terminal gains performs better. The fixed high-gain baseline incurs a small saturation fraction (1.22% under payload mismatch and 1.26% under combined stress); F1 and A1 have 0% saturation in those scenarios. No run exceeded 99% of a joint range.
 
-## 🖼️ Figures
+### Kp-cap sensitivity
+
+| Scenario | 1.5× Kp | 2.0× Kp | 2.5× Kp | 3.0× Kp |
+| --- | ---: | ---: | ---: | ---: |
+| Payload mismatch | 0.05550 | 0.04962 | 0.04712 | 0.04612 |
+| Combined stress | 0.05812 | 0.05203 | 0.04983 | 0.04932 |
+
+Values are mean joint RMSE in radians. The monotonic decrease shows that the upper Kp bound materially affects the reported performance; the original 2.5× value is a heuristic design bound, not a theoretically optimal value.
+
+## Figures
 
 ### Joint-space tracking accuracy
 
-![Joint RMSE by controller and scenario](results/figures/joint_rmse_comparison.png)
+![Joint RMSE by controller and scenario](results_revision/figures/joint_rmse_comparison.png)
 
-### Adaptive improvement under uncertainty
+### Paired adaptive improvement over F1
 
-![Paired adaptive improvement and 95% confidence intervals](results/figures/improvement_ci.png)
+![Paired adaptive improvement and 95% confidence intervals](results_revision/figures/improvement_ci.png)
 
 ### Representative combined-stress trajectory
 
-![Three-joint tracking in the combined scenario](results/figures/tracking_combined.png)
+![Three-joint tracking in the combined scenario](results_revision/figures/tracking_combined.png)
+
+### Kp-cap sensitivity
+
+![Kp-cap sensitivity in payload and combined scenarios](results_revision/figures/kp_cap_sensitivity.png)
 
 ### Control effort
 
-![Torque RMS by controller and scenario](results/figures/effort_comparison.png)
+![Torque RMS by controller and scenario](results_revision/figures/effort_comparison.png)
 
-All eleven original plots are available in [`results/figures/`](results/figures/).
+All generated figures and time-series traces are available in `results_revision/figures/` and `results_revision/trace_*.csv`.
 
-## ⚙️ Reproducibility
+## Reproducibility
 
-Clone the repository and reproduce the study:
+Clone the repository and reproduce the revised study:
 
 ```bash
 git clone https://github.com/vitor-souza-ime/adaptive-pid-mujoco-benchmark.git
 cd adaptive-pid-mujoco-benchmark
 python -m pip install -r requirements.txt
 python -m pytest tests -q
-python study.py --seeds 20 --duration 16 --output results
+python study.py --seeds 20 --duration 16 --calibration-seeds 20 --sensitivity-seeds 20 --output results_revision
 ```
 
-The implementation uses Python, MuJoCo, NumPy, SciPy, pandas, Matplotlib, and pytest. It uses fixed seed mappings for initial joint configurations, measurement noise, and perturbations, so controller comparisons remain paired.
+The MuJoCo dependency is pinned to 4.0.1. The script writes raw trials, calibration data, paired bootstrap comparisons, supplementary metrics, sensitivity outputs, traces, figures, and a configuration record.
 
 ### Repository layout
 
@@ -106,34 +130,39 @@ adaptive-pid-mujoco-benchmark/
 ├── requirements.txt
 ├── tests/
 │   └── test_study.py
-└── results/
+├── results/                 # Original 400-run dataset; historical baseline
+└── results_revision/        # Revised 680-run experiment; current manuscript data
     ├── config.json
     ├── trials.csv
+    ├── calibration_runs.csv
     ├── paired_bootstrap.csv
+    ├── supplementary_metrics.csv
+    ├── sensitivity_kp_cap.csv
+    ├── sensitivity_summary.csv
     ├── trace_*.csv
     └── figures/
-        └── *.png
 ```
 
-`trials.csv` includes all 400 simulation-level metrics; `paired_bootstrap.csv` contains scenario-level means, improvements, and confidence intervals. The trace files provide time-series data for a representative paired seed. Eleven plots are generated from the measured outputs.
+The original `results/` folder is retained for provenance and should not be confused with the revised results used in the current manuscript.
 
-## 🧠 Control implementation
+## Control implementation and model correction
 
-- Identical initial PID gains across fixed and adaptive controllers: Kp = [12, 14, 8], Ki = [0.60, 0.60, 0.35], Kd = [2.0, 2.3, 1.2].
-- Conditional integration and an integral clamp prevent simple saturation-induced windup.
-- The adaptive strategy inspects consecutive 50-step error-RMSE windows and applies bounded changes only when tracking error remains above a declared threshold.
-- Motor input and actual joint torque are treated as different units: **motor control = desired joint torque / actuator gear**.
-- Nominal-model gravity compensation is deliberately *not* retuned when the physical payload changes.
+- Initial gains for F0, F1, A0, and A1: Kp = [12, 14, 8], Ki = [0.60, 0.60, 0.35], Kd = [2.0, 2.3, 1.2].
+- The adaptive rule uses consecutive 50-step error-RMSE windows and bounded gain updates. Its thresholds and increments are engineering heuristics, not a formal stability law.
+- Motor input and actual joint torque are distinct quantities: **motor control = desired joint torque / actuator gear**.
+- The original `pidmujoco` demonstration assigned values called `torques` directly to `data.ctrl` despite actuator gears [20, 20, 10]. The resulting joint torques were therefore scaled by the actuator gears. The original hand-coded gravity terms were also simplified and did not fully represent the downstream center-of-mass moments. Those demonstration values are not reused as quantitative results in the revised study.
+- The revised implementation converts desired joint torques into motor-control units and computes nominal gravity compensation from MuJoCo's `qfrc_bias`.
 
-## ✅ Validation and limitations
+## Validation and limitations
 
-Automated checks cover forward kinematics against MuJoCo, motor-gear/joint-torque conversion, and deterministic paired execution with torque bounds. The reported analysis uses full-trajectory metrics rather than manually reading values from plots.
+Automated checks cover the payload-derived integral limits, forward kinematics against MuJoCo, motor-gear/joint-torque conversion, fixed-equivalent-gain behavior, Kp-cap bounds, and deterministic paired execution.
 
-This is a **simulation-only empirical study**. The adaptation rule is heuristic; the experiments do not prove Lyapunov stability, real-world robustness, or superiority over advanced adaptive controllers that were not implemented as comparators. Results should not be generalized to other payloads, robots, or disturbance profiles without further testing.
+This is a simulation-only empirical study. The adaptation rule is heuristic; the experiments do not prove Lyapunov stability, real-world robustness, or superiority over advanced adaptive controllers that were not implemented as comparators. Confidence intervals reflect between-seed variation (initial conditions, sensor noise, and pulse-amplitude variation), not uncertainty in controller parameters or model structure.
 
-## 📚 Research context and attribution
+## Research context and attribution
 
 - Original robot experiment: [vitor-souza-ime/pidmujoco](https://github.com/vitor-souza-ime/pidmujoco), source commit `055319e251a11f1042b974f8a897a6300fa2ed1d`.
+- Current revised benchmark: [vitor-souza-ime/adaptive-pid-mujoco-benchmark](https://github.com/vitor-souza-ime/adaptive-pid-mujoco-benchmark).
 - Todorov, Erez & Tassa (2012). *MuJoCo: A physics engine for model-based control*. [DOI](https://doi.org/10.1109/IROS.2012.6386109).
 - Lee et al. (2020). *An Adaptive PID Control for Robot Manipulators Under Substantial Payload Variations*. [DOI](https://doi.org/10.1109/ACCESS.2020.3014348).
 - Qiao et al. (2022). *Adaptive PID control of robotic manipulators without equality/inequality constraints on control gains*. [DOI](https://doi.org/10.1002/rnc.5849).
