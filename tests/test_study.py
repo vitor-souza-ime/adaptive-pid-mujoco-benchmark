@@ -8,7 +8,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from model import robot_xml
-from study import (GEAR, TORQUE_LIMIT, INTEGRAL_LIMIT, KI0, KP0,\n                   PAYLOAD_MISMATCH_TORQUE_NM, desired_ee_xyz, simulate)
+from study import (GEAR, TORQUE_LIMIT, INTEGRAL_LIMIT, KI0, KP0,
+                   PAYLOAD_MISMATCH_TORQUE_NM, desired_ee_xyz, simulate)
 
 
 def test_forward_kinematics_against_mujoco():
