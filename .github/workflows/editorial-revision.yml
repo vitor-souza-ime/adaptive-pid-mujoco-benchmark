@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - editorial-revision-2026
+      - reviewer-complete-2026
+    paths-ignore:
+      - 'results_revision/**'
   workflow_dispatch:
 
 permissions:
