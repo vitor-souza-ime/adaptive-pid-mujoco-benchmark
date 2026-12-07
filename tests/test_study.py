@@ -8,8 +8,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from model import robot_xml
-from study import (GEAR, TORQUE_LIMIT, INTEGRAL_LIMIT, KI0, KP0,
-                   PAYLOAD_MISMATCH_TORQUE_NM, desired_ee_xyz, simulate)
+from study import (GEAR, TORQUE_LIMIT, INTEGRAL_LIMIT, KI0, KP0, KD0,
+                   ADAPTATION_DEFAULTS, HEURISTIC_SENSITIVITY_LEVELS,
+                   JointPID, PAYLOAD_MISMATCH_TORQUE_NM, desired_ee_xyz, simulate)
 
 
 def test_forward_kinematics_against_mujoco():
@@ -69,3 +70,39 @@ def test_adaptive_kp_respects_sensitivity_cap():
     final_kp = np.array([
         row["final_kp_j1"], row["final_kp_j2"], row["final_kp_j3"]])
     assert np.all(final_kp <= 1.5 * KP0 + 1e-10)
+
+
+def test_heuristic_sensitivity_levels_bracket_baseline():
+    assert set(HEURISTIC_SENSITIVITY_LEVELS) == set(ADAPTATION_DEFAULTS)
+    for name, levels in HEURISTIC_SENSITIVITY_LEVELS.items():
+        baseline = ADAPTATION_DEFAULTS[name]
+        assert len(levels) == 2
+        assert levels[0] < baseline < levels[1]
+
+
+def test_error_threshold_override_changes_proportional_update():
+    model = mujoco.MjModel.from_xml_string(robot_xml())
+    low_threshold = JointPID(
+        model, adaptive=True, gravity=True,
+        adaptation_parameters={"error_threshold_rad": 0.012})
+    high_threshold = JointPID(
+        model, adaptive=True, gravity=True,
+        adaptation_parameters={"error_threshold_rad": 0.018})
+    for _ in range(100):
+        sample = np.array([0.02, 0.02, 0.02])
+        low_threshold.history.append(sample.copy())
+        high_threshold.history.append(sample.copy())
+    low_threshold.adapt()
+    high_threshold.adapt()
+    assert np.all(low_threshold.kp > high_threshold.kp)
+    assert np.all(low_threshold.kp <= 2.5 * KP0)
+    assert np.all(low_threshold.kd <= ADAPTATION_DEFAULTS["kd_cap_multiplier"] * KD0)
+
+
+def test_window_and_update_interval_overrides_are_accepted():
+    row, _ = simulate(
+        "payload", "adaptive_gravity", 2, 12.0,
+        adaptation_parameters={"window_length_steps": 25,
+                              "adaptation_interval_steps": 100})
+    assert row["finite"] == 1
+    assert row["adaptation_events"] > 0
