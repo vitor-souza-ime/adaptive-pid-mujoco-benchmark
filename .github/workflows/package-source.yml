@@ -1,0 +1,26 @@
+name: Package complete PID benchmark snapshot
+
+on:
+  push:
+    branches:
+      - package-source-2026
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create repository archive
+        run: |
+          mkdir -p /tmp/package
+          git archive --format=zip --prefix=adaptive-pid-mujoco-benchmark/ HEAD -o /tmp/package/adaptive-pid-mujoco-benchmark.zip
+      - name: Upload complete source and results
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptive-pid-mujoco-benchmark-complete
+          path: /tmp/package/adaptive-pid-mujoco-benchmark.zip
+          if-no-files-found: error
+          retention-days: 90
