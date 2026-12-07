@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  smoke-test:
+  full-study:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,11 +23,18 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
       - name: Run automated tests
         run: python -m pytest tests -q
-      - name: Run short MuJoCo smoke test
-        run: python study.py --seeds 2 --duration 12 --output smoke-results
-      - name: Upload smoke-test output
+      - name: Run revised factorial study and sensitivity analysis
+        run: >-
+          python study.py
+          --seeds 20
+          --duration 16
+          --calibration-seeds 20
+          --sensitivity-seeds 20
+          --output results_revision
+      - name: Upload complete revision results
         uses: actions/upload-artifact@v4
         with:
-          name: editorial-smoke-test
-          path: smoke-results/
+          name: pid-benchmark-revision-results
+          path: results_revision/
           if-no-files-found: error
+          retention-days: 90
