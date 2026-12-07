@@ -147,6 +147,7 @@ python study.py --seeds 20 --duration 16 --calibration-seeds 20 --sensitivity-se
 ```
 
 The MuJoCo dependency is pinned to 4.0.1. The script writes raw trials, calibration data, paired bootstrap comparisons, supplementary metrics, sensitivity outputs, traces, figures, and a configuration record.
+After a successful run on the revision branch, GitHub Actions publishes the complete results_revision/ dataset to that branch so the manuscript tables can be traced to the committed CSV outputs.
 
 ### Repository layout
 
