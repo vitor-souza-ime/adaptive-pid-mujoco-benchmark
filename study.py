@@ -1,6 +1,6 @@
 """Paired, physically consistent MuJoCo study of fixed and adaptive PID control.
 
-Run: python study.py --seeds 20 --duration 16 --output results
+Run: python study.py --seeds 20 --duration 16 --calibration-seeds 20 --sensitivity-seeds 20 --output results_revision
 All scientific metrics and plots are derived from the generated raw trajectories.
 """
 
