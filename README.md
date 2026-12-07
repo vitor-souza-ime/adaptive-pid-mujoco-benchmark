@@ -2,9 +2,9 @@
 
 Reproducible evaluation of fixed and bounded adaptive PID control for a three-degree-of-freedom robotic manipulator, with explicit control of payload uncertainty, external disturbances, actuator gearing, gravity compensation, and fixed-gain equivalence.
 
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-2374ab) ![Study](https://img.shields.io/badge/Simulations-680-15803d) ![Research](https://img.shields.io/badge/Research-reproducible-555555)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-2374ab) ![Study](https://img.shields.io/badge/Simulations-1320-15803d) ![Research](https://img.shields.io/badge/Research-reproducible-555555)
 
-> Repository status: the revised experiment, automated tests, complete simulation-level data, calibration runs, Kp-cap sensitivity results, representative traces, and generated figures are available in `results_revision/`.
+> Repository status: the revised experiment, automated tests, complete simulation-level data, calibration runs, Kp-cap and heuristic-parameter sensitivity results, representative traces, and generated figures are available in `results_revision/`.
 
 ## Research question
 
@@ -51,6 +51,16 @@ The adaptation rule is explicitly parameterized so that its heuristic design cho
 
 The existing Kp upper-bound sweep remains separate (1.5×, 2.0×, 2.5×, and 3.0×). Raw outputs are stored in sensitivity_heuristics.csv and the paired bootstrap summary in sensitivity_heuristics_summary.csv. This is a one-factor-at-a-time screening analysis; it does not estimate interactions among heuristic parameters or establish a globally optimal setting.
 
+Observed paired effects relative to the default A1 configuration (positive values indicate lower RMSE):
+
+- The adaptation interval was the most influential temporal setting. Reducing it to 25 steps improved RMSE by 5.16% (95% CI 5.05–5.27%) under payload mismatch and 7.02% (6.76–7.27%) in the combined scenario. Increasing it to 100 steps worsened RMSE by 13.40% (13.21–13.60%) and 14.55% (14.15–14.94%), respectively.
+- Increasing the error-window length to 100 samples worsened RMSE by 12.00% under payload mismatch and 10.30% in the combined scenario. A 25-sample window had a small effect: 0.11% improvement under payload mismatch (its CI includes zero) and 1.64% in the combined scenario.
+- Reducing the Kp update coefficient to 0.009 worsened RMSE by 4.79% and 5.26%; increasing it to 0.015 improved RMSE by 0.85% and 2.40%.
+- A 3% minimum-decline criterion worsened RMSE by 7.47% and 6.15%, whereas 7% improved it by 0.40% and 1.96%. The error threshold had smaller effects (approximately +0.35/+0.51% at 0.012 rad and −0.98/−0.98% at 0.018 rad).
+- Changes to the zero-crossing threshold, Kd increment, and Kd cap produced negligible RMSE changes in these two scenarios. No torque saturation occurred in the heuristic-parameter sensitivity runs.
+
+These results show that performance depends strongly on the temporal update settings and proportional-gain increment. They do not establish a universally optimal setting because the sweep is one-factor-at-a-time and limited to two stress scenarios.
+
 ### Controllers
 
 | ID | Controller | Gravity compensation | PID gains |
@@ -96,7 +106,7 @@ The revised results therefore show that A1 improves over the conservative F1 bas
 | Scenario | 1.5× Kp | 2.0× Kp | 2.5× Kp | 3.0× Kp |
 | --- | ---: | ---: | ---: | ---: |
 | Payload mismatch | 0.05550 | 0.04962 | 0.04712 | 0.04612 |
-| Combined stress | 0.05812 | 0.05203 | 0.04983 | 0.04932 |
+| Combined stress | 0.05811 | 0.05203 | 0.04983 | 0.04932 |
 
 Values are mean joint RMSE in radians. The monotonic decrease shows that the upper Kp bound materially affects the reported performance; the original 2.5× value is a heuristic design bound, not a theoretically optimal value.
 
@@ -149,7 +159,7 @@ adaptive-pid-mujoco-benchmark/
 ├── tests/
 │   └── test_study.py
 ├── results/                 # Original 400-run dataset; historical baseline
-└── results_revision/        # Revised 680-run experiment; current manuscript data
+└── results_revision/        # Revised 1,320-run experiment; current manuscript data
     ├── config.json
     ├── trials.csv
     ├── calibration_runs.csv
