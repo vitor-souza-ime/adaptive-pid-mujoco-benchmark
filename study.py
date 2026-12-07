@@ -35,6 +35,28 @@ JOINT_NAMES = ("J1", "J2", "J3")
 KP_CAP_MULTIPLIERS = (1.5, 2.0, 2.5, 3.0)
 INTEGRAL_LIMIT_MARGIN = 1.10
 
+# Heuristic adaptation settings. These are engineering choices, not stability gains.
+ADAPTATION_DEFAULTS = {
+    "error_threshold_rad": 0.015,
+    "kp_step_gain": 0.012,
+    "minimum_improvement_fraction": 0.05,
+    "zero_crossing_threshold": 8,
+    "kd_step_fraction": 0.015,
+    "kd_cap_multiplier": 2.0,
+    "adaptation_interval_steps": 50,
+    "window_length_steps": 50,
+}
+HEURISTIC_SENSITIVITY_LEVELS = {
+    "error_threshold_rad": (0.012, 0.018),
+    "kp_step_gain": (0.009, 0.015),
+    "minimum_improvement_fraction": (0.03, 0.07),
+    "zero_crossing_threshold": (6, 10),
+    "kd_step_fraction": (0.010, 0.020),
+    "kd_cap_multiplier": (1.5, 2.5),
+    "adaptation_interval_steps": (25, 100),
+    "window_length_steps": (25, 100),
+}
+
 
 def payload_mismatch_torque() -> np.ndarray:
     """Gravity-torque difference caused by increasing payload from 0.1 to 0.4 kg.
@@ -112,7 +134,8 @@ class JointPID:
     def __init__(self, model: mujoco.MjModel, adaptive: bool, gravity: bool,
                  fixed_kp: np.ndarray | None = None,
                  fixed_kd: np.ndarray | None = None,
-                 kp_cap_multiplier: float = 2.5):
+                 kp_cap_multiplier: float = 2.5,
+                 adaptation_parameters: dict | None = None):
         self.model = model
         self.adaptive = adaptive
         self.gravity = gravity
@@ -120,8 +143,19 @@ class JointPID:
         self.ki = KI0.copy()
         self.kd = KD0.copy() if fixed_kd is None else np.asarray(fixed_kd, dtype=float).copy()
         self.kp_cap_multiplier = float(kp_cap_multiplier)
+        self.adaptation_parameters = {**ADAPTATION_DEFAULTS, **(adaptation_parameters or {})}
+        self.adaptation_parameters["adaptation_interval_steps"] = int(self.adaptation_parameters["adaptation_interval_steps"])
+        self.adaptation_parameters["window_length_steps"] = int(self.adaptation_parameters["window_length_steps"])
+        if self.adaptation_parameters["error_threshold_rad"] <= 0:
+            raise ValueError("error_threshold_rad must be positive")
+        if not 0 <= self.adaptation_parameters["minimum_improvement_fraction"] < 1:
+            raise ValueError("minimum_improvement_fraction must be in [0, 1)")
+        if self.adaptation_parameters["adaptation_interval_steps"] < 1 or self.adaptation_parameters["window_length_steps"] < 1:
+            raise ValueError("adaptation interval and window length must be positive integers")
+        if self.adaptation_parameters["kd_cap_multiplier"] < 1:
+            raise ValueError("kd_cap_multiplier must be >= 1")
         self.integral = np.zeros(3)
-        self.history = deque(maxlen=100)
+        self.history = deque(maxlen=2 * self.adaptation_parameters["window_length_steps"])
         self.events = 0
         # The controller is calibrated to the *nominal* 0.1 kg end mass.
         # In the payload tests, the actual plant has 0.4 kg; the controller
@@ -154,27 +188,35 @@ class JointPID:
         unsaturated = self.kp * error + self.ki * self.integral + self.kd * vel_error + gravity
         torque = np.clip(unsaturated, -TORQUE_LIMIT, TORQUE_LIMIT)
         self.history.append(error.copy())
-        if self.adaptive and (step + 1) % 50 == 0 and len(self.history) == 100:
+        interval = self.adaptation_parameters["adaptation_interval_steps"]
+        if self.adaptive and (step + 1) % interval == 0 and len(self.history) == self.history.maxlen:
             self.adapt()
         return torque
 
     def adapt(self) -> None:
         e = np.asarray(self.history)
-        old = np.sqrt(np.mean(e[:50] ** 2, axis=0))
-        recent = np.sqrt(np.mean(e[50:] ** 2, axis=0))
-        threshold = np.array([0.015, 0.015, 0.015])
-        # Adapt only if RMS exceeds a declared tracking target and is not
-        # already declining by at least 5% across successive windows.
-        not_improving = recent >= 0.95 * np.maximum(old, 1e-9)
+        window = self.adaptation_parameters["window_length_steps"]
+        old = np.sqrt(np.mean(e[:window] ** 2, axis=0))
+        recent = np.sqrt(np.mean(e[window:] ** 2, axis=0))
+        threshold_value = float(self.adaptation_parameters["error_threshold_rad"])
+        threshold = np.full(3, threshold_value)
+        # Adapt only when the recent RMSE exceeds the target and its decline
+        # relative to the preceding window is smaller than the configured amount.
+        min_improvement = float(self.adaptation_parameters["minimum_improvement_fraction"])
+        not_improving = recent >= (1.0 - min_improvement) * np.maximum(old, 1e-9)
         factor = np.clip((recent - threshold) / threshold, 0.0, 3.0)
         increase = (recent > threshold) & not_improving
-        self.kp[increase] *= 1.0 + 0.012 * factor[increase]
-        # Detect a sustained error sign reversal pattern; increase damping.
+        kp_step = float(self.adaptation_parameters["kp_step_gain"])
+        self.kp[increase] *= 1.0 + kp_step * factor[increase]
+        # Detect sustained error sign reversals and increase damping.
         zero_crossings = np.sum(e[1:] * e[:-1] < 0, axis=0)
-        oscillatory = (zero_crossings >= 8) & (recent > threshold)
-        self.kd[oscillatory] *= 1.015
+        crossing_limit = int(self.adaptation_parameters["zero_crossing_threshold"])
+        oscillatory = (zero_crossings >= crossing_limit) & (recent > threshold)
+        kd_step = float(self.adaptation_parameters["kd_step_fraction"])
+        self.kd[oscillatory] *= 1.0 + kd_step
         self.kp = np.clip(self.kp, KP0, self.kp_cap_multiplier * KP0)
-        self.kd = np.clip(self.kd, KD0, 2.0 * KD0)
+        kd_cap = float(self.adaptation_parameters["kd_cap_multiplier"])
+        self.kd = np.clip(self.kd, KD0, kd_cap * KD0)
         self.events += 1
 
 
@@ -193,7 +235,8 @@ def disturbance_torque(t: float, enabled: bool, seed: int) -> np.ndarray:
 
 def simulate(name: str, controller_name: str, seed: int, duration: float = 16.0,
              store_trace: bool = False, fixed_gains=None,
-             kp_cap_multiplier: float = 2.5):
+             kp_cap_multiplier: float = 2.5,
+             adaptation_parameters: dict | None = None):
     s = scenario_spec(name)
     model = mujoco.MjModel.from_xml_string(robot_xml(s.mass))
     data = mujoco.MjData(model)
@@ -213,7 +256,8 @@ def simulate(name: str, controller_name: str, seed: int, duration: float = 16.0,
         gravity = controller_name.endswith("gravity") and "no_gravity" not in controller_name
         fixed_kp, fixed_kd = None, None
     pid = JointPID(model, adaptive, gravity, fixed_kp=fixed_kp,
-                   fixed_kd=fixed_kd, kp_cap_multiplier=kp_cap_multiplier)
+                   fixed_kd=fixed_kd, kp_cap_multiplier=kp_cap_multiplier,
+                   adaptation_parameters=adaptation_parameters)
     dt = float(model.opt.timestep)
     total_steps = int(round(duration / dt))
     rec = {k: [] for k in ("time", "q", "ref", "joint_error", "ee_error",
@@ -371,6 +415,61 @@ def sensitivity_summary(sensitivity: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def heuristic_sensitivity_summary(sensitivity: pd.DataFrame, baseline_metrics: pd.DataFrame) -> pd.DataFrame:
+    """Paired seed-level effects of one-at-a-time heuristic parameter changes."""
+    rows = []
+    for parameter, values in HEURISTIC_SENSITIVITY_LEVELS.items():
+        for value in values:
+            for scenario in ("payload", "combined"):
+                subset = sensitivity[(sensitivity.parameter == parameter) &
+                                     (sensitivity.parameter_value == value) &
+                                     (sensitivity.scenario == scenario)].copy()
+                base = baseline_metrics[(baseline_metrics.controller == "adaptive_gravity") &
+                                        (baseline_metrics.scenario == scenario)][
+                                            ["seed", "joint_rmse"]].rename(
+                                                columns={"joint_rmse": "baseline_joint_rmse"})
+                paired = subset.merge(base, on="seed", how="inner", validate="one_to_one")
+                if len(paired) < 2:
+                    raise ValueError(f"Insufficient paired seeds for {parameter}={value}, {scenario}")
+                rmse = paired["joint_rmse"].to_numpy(dtype=float)
+                base_rmse = paired["baseline_joint_rmse"].to_numpy(dtype=float)
+                improvement = 100.0 * (base_rmse - rmse) / np.maximum(base_rmse, 1e-12)
+                delta = rmse - base_rmse
+                seed_key = sum(ord(ch) for ch in f"{parameter}:{value}:{scenario}")
+                rng = np.random.default_rng(1700 + seed_key)
+                indices = rng.integers(0, len(paired), size=(10000, len(paired)))
+                improvement_boot = np.mean(improvement[indices], axis=1)
+                delta_boot = np.mean(delta[indices], axis=1)
+                rmse_boot = np.mean(rmse[indices], axis=1)
+                imp_lo, imp_hi = np.quantile(improvement_boot, [0.025, 0.975])
+                delta_lo, delta_hi = np.quantile(delta_boot, [0.025, 0.975])
+                rmse_lo, rmse_hi = np.quantile(rmse_boot, [0.025, 0.975])
+                rows.append({
+                    "parameter": parameter,
+                    "baseline_value": ADAPTATION_DEFAULTS[parameter],
+                    "parameter_value": value,
+                    "scenario": scenario,
+                    "n_seeds": len(paired),
+                    "joint_rmse_mean": float(np.mean(rmse)),
+                    "joint_rmse_ci95_low": float(rmse_lo),
+                    "joint_rmse_ci95_high": float(rmse_hi),
+                    "paired_delta_rmse_mean": float(np.mean(delta)),
+                    "paired_delta_rmse_ci95_low": float(delta_lo),
+                    "paired_delta_rmse_ci95_high": float(delta_hi),
+                    "paired_improvement_mean_pct": float(np.mean(improvement)),
+                    "paired_improvement_ci95_low_pct": float(imp_lo),
+                    "paired_improvement_ci95_high_pct": float(imp_hi),
+                    "effort_rms_mean_Nm": float(paired.effort_rms_Nm.mean()),
+                    "saturation_fraction_mean": float(paired.saturation_fraction.mean()),
+                    "adaptation_events_mean": float(paired.adaptation_events.mean()),
+                    "final_kp_j2_mean": float(paired.final_kp_j2.mean()),
+                    "final_kp_j3_mean": float(paired.final_kp_j3.mean()),
+                    "final_kd_j2_mean": float(paired.final_kd_j2.mean()),
+                    "final_kd_j3_mean": float(paired.final_kd_j3.mean()),
+                })
+    return pd.DataFrame(rows)
+
+
 def make_figures(metrics: pd.DataFrame, paired: pd.DataFrame, traces: dict, directory: Path):
     directory.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
@@ -497,6 +596,8 @@ def main():
     args = parser.parse_args()
     if args.seeds < 2 or args.calibration_seeds < 2 or args.sensitivity_seeds < 2 or args.duration < 12:
         parser.error("Use at least 2 seeds for each stage and duration >= 12 s")
+    if args.sensitivity_seeds > args.seeds:
+        parser.error("--sensitivity-seeds must not exceed --seeds so heuristic effects can be paired to the main A1 runs")
 
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
@@ -553,6 +654,27 @@ def main():
     supplementary = supplementary_metrics(df)
     supplementary.to_csv(out / "supplementary_metrics.csv", index=False)
 
+    # One-at-a-time sensitivity of all remaining heuristic adaptation parameters.
+    # The main A1 runs provide the matched baseline for the same scenario and seed.
+    heuristic_rows = []
+    for parameter, levels in HEURISTIC_SENSITIVITY_LEVELS.items():
+        for value in levels:
+            print(f"Heuristic sensitivity: {parameter}={value} ...", flush=True)
+            parameter_override = {parameter: value}
+            for scenario in ("payload", "combined"):
+                for seed in range(args.sensitivity_seeds):
+                    row, _ = simulate(
+                        scenario, "adaptive_gravity", seed, args.duration,
+                        adaptation_parameters=parameter_override)
+                    row["parameter"] = parameter
+                    row["baseline_value"] = ADAPTATION_DEFAULTS[parameter]
+                    row["parameter_value"] = value
+                    heuristic_rows.append(row)
+    heuristic_sensitivity = pd.DataFrame(heuristic_rows)
+    heuristic_sensitivity.to_csv(out / "sensitivity_heuristics.csv", index=False)
+    heuristic_summary = heuristic_sensitivity_summary(heuristic_sensitivity, df)
+    heuristic_summary.to_csv(out / "sensitivity_heuristics_summary.csv", index=False)
+
     # Sensitivity of the most influential adaptation bound (upper Kp multiplier).
     sensitivity_rows = []
     for scenario in ("payload", "combined"):
@@ -586,7 +708,10 @@ def main():
         "integral_limit_rad_s": INTEGRAL_LIMIT.tolist(),
         "payload_mismatch_torque_at_horizontal_Nm": PAYLOAD_MISMATCH_TORQUE_NM.tolist(),
         "integral_limit_margin": INTEGRAL_LIMIT_MARGIN,
-        "adaptation_interval_steps": 50, "history_length_steps": 100,
+        "adaptation_parameters": ADAPTATION_DEFAULTS,
+        "heuristic_sensitivity_levels": {k: list(v) for k, v in HEURISTIC_SENSITIVITY_LEVELS.items()},
+        "adaptation_interval_steps": ADAPTATION_DEFAULTS["adaptation_interval_steps"],
+        "history_length_steps": 2 * ADAPTATION_DEFAULTS["window_length_steps"],
         "gravity_compensator_nominal_payload_kg": 0.1,
         "payload_scenarios_mismatch_controller": True,
         "bootstrap_resamples": 10000,
@@ -599,6 +724,7 @@ def main():
         "Kp_cap_sensitivity_multipliers": list(KP_CAP_MULTIPLIERS),
         "sensitivity_scenarios": ["payload", "combined"],
         "sensitivity_seeds": args.sensitivity_seeds,
+        "heuristic_sensitivity_runs": len(HEURISTIC_SENSITIVITY_LEVELS) * 2 * 2 * args.sensitivity_seeds,
         "causal_comparison": "paired independent full trajectories; F2 gains calibrated on separate seeds",
         "stability_claim": "empirical only; no formal stability guarantee",
     }
@@ -606,8 +732,10 @@ def main():
 
     print("\nPaired contrasts for joint RMSE (positive = treatment has lower error):")
     print(paired[paired.metric == "joint_rmse"].to_string(index=False))
-    print("\nSensitivity summary:")
+    print("\nKp-cap sensitivity summary:")
     print(sens_summary.to_string(index=False))
+    print("\nHeuristic-parameter sensitivity summary:")
+    print(heuristic_summary.to_string(index=False))
     print("\nWrote", out.resolve(), flush=True)
 
 

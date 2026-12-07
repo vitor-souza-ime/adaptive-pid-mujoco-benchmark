@@ -8,6 +8,7 @@ on:
       - completed
     branches:
       - editorial-revision-2026
+      - reviewer-complete-2026
 
 permissions:
   actions: read

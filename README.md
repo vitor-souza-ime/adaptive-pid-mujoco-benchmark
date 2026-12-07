@@ -2,9 +2,9 @@
 
 Reproducible evaluation of fixed and bounded adaptive PID control for a three-degree-of-freedom robotic manipulator, with explicit control of payload uncertainty, external disturbances, actuator gearing, gravity compensation, and fixed-gain equivalence.
 
-![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-2374ab) ![Study](https://img.shields.io/badge/Simulations-680-15803d) ![Research](https://img.shields.io/badge/Research-reproducible-555555)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-2374ab) ![Study](https://img.shields.io/badge/Simulations-1320-15803d) ![Research](https://img.shields.io/badge/Research-reproducible-555555)
 
-> Repository status: the revised experiment, automated tests, complete simulation-level data, calibration runs, Kp-cap sensitivity results, representative traces, and generated figures are available in `results_revision/`.
+> Repository status: the revised experiment, automated tests, complete simulation-level data, calibration runs, Kp-cap and heuristic-parameter sensitivity results, representative traces, and generated figures are available in `results_revision/`.
 
 ## Research question
 
@@ -19,7 +19,8 @@ The benchmark uses paired seed-level comparisons. It distinguishes improvement o
 - Main factorial study: 5 controllers × 5 scenarios × 20 paired seeds = 500 runs.
 - F2 calibration: 20 independent adaptive-payload runs using seeds 10000–10019.
 - Kp-cap sensitivity: 4 upper bounds (1.5×, 2.0×, 2.5×, 3.0×) × 2 scenarios × 20 seeds = 160 runs.
-- Total: 680 simulations and 2,176,000 integration steps.
+- Heuristic-parameter sensitivity: 8 parameters × 2 alternative levels × 2 stress scenarios × 20 paired seeds = 640 runs. Each alternative is compared with the corresponding A1 run from the main factorial study.
+- Total: 1,320 simulations and 4,224,000 integration steps.
 - Actuation: joint torque limits [6, 6, 3] N·m; desired joint torque is converted to motor control units using gears [20, 20, 10].
 - Nominal end-effector mass: 0.10 kg; uncertain-payload condition: 0.40 kg. The controller's gravity model remains calibrated to 0.10 kg.
 - Primary metric: joint-space RMSE over all three joints and all 3,200 time steps.
@@ -32,6 +33,33 @@ The original single integral-state clamp of ±0.35 rad·s was insufficient to co
 `[0.35, 3.2373, 2.7748] rad·s`
 
 The J2 and J3 limits are derived from the MuJoCo gravity-bias difference at the horizontal configuration, divided by the corresponding Ki, with a 10% margin. The resulting payload-induced torque differences are approximately 1.7658 N·m and 0.8829 N·m.
+
+### Adaptive-rule parameter sensitivity
+
+The adaptation rule is explicitly parameterized so that its heuristic design choices can be tested independently. The one-factor-at-a-time sweep changes each parameter to a lower and a higher value while holding the remaining settings at their baseline values. Each alternative is evaluated in the payload-mismatch and combined-stress scenarios with the same 20 seeds as the main A1 runs, allowing paired seed-level comparisons.
+
+| Parameter | Baseline | Lower | Higher |
+| --- | ---: | ---: | ---: |
+| Error threshold (rad) | 0.015 | 0.012 | 0.018 |
+| Kp update coefficient | 0.012 | 0.009 | 0.015 |
+| Minimum error decline criterion | 5% | 3% | 7% |
+| Error zero-crossing threshold | 8 | 6 | 10 |
+| Kd update increment | 1.5% | 1.0% | 2.0% |
+| Kd upper-bound multiplier | 2.0× | 1.5× | 2.5× |
+| Adaptation interval (steps) | 50 | 25 | 100 |
+| Error-window length (steps) | 50 | 25 | 100 |
+
+The existing Kp upper-bound sweep remains separate (1.5×, 2.0×, 2.5×, and 3.0×). Raw outputs are stored in sensitivity_heuristics.csv and the paired bootstrap summary in sensitivity_heuristics_summary.csv. This is a one-factor-at-a-time screening analysis; it does not estimate interactions among heuristic parameters or establish a globally optimal setting.
+
+Observed paired effects relative to the default A1 configuration (positive values indicate lower RMSE):
+
+- The adaptation interval was the most influential temporal setting. Reducing it to 25 steps improved RMSE by 5.16% (95% CI 5.05–5.27%) under payload mismatch and 7.02% (6.76–7.27%) in the combined scenario. Increasing it to 100 steps worsened RMSE by 13.40% (13.21–13.60%) and 14.55% (14.15–14.94%), respectively.
+- Increasing the error-window length to 100 samples worsened RMSE by 12.00% under payload mismatch and 10.30% in the combined scenario. A 25-sample window had a small effect: 0.11% improvement under payload mismatch (its CI includes zero) and 1.64% in the combined scenario.
+- Reducing the Kp update coefficient to 0.009 worsened RMSE by 4.79% and 5.26%; increasing it to 0.015 improved RMSE by 0.85% and 2.40%.
+- A 3% minimum-decline criterion worsened RMSE by 7.47% and 6.15%, whereas 7% improved it by 0.40% and 1.96%. The error threshold had smaller effects (approximately +0.35/+0.51% at 0.012 rad and −0.98/−0.98% at 0.018 rad).
+- Changes to the zero-crossing threshold, Kd increment, and Kd cap produced negligible RMSE changes in these two scenarios. No torque saturation occurred in the heuristic-parameter sensitivity runs.
+
+These results show that performance depends strongly on the temporal update settings and proportional-gain increment. They do not establish a universally optimal setting because the sweep is one-factor-at-a-time and limited to two stress scenarios.
 
 ### Controllers
 
@@ -78,7 +106,7 @@ The revised results therefore show that A1 improves over the conservative F1 bas
 | Scenario | 1.5× Kp | 2.0× Kp | 2.5× Kp | 3.0× Kp |
 | --- | ---: | ---: | ---: | ---: |
 | Payload mismatch | 0.05550 | 0.04962 | 0.04712 | 0.04612 |
-| Combined stress | 0.05812 | 0.05203 | 0.04983 | 0.04932 |
+| Combined stress | 0.05811 | 0.05203 | 0.04983 | 0.04932 |
 
 Values are mean joint RMSE in radians. The monotonic decrease shows that the upper Kp bound materially affects the reported performance; the original 2.5× value is a heuristic design bound, not a theoretically optimal value.
 
@@ -131,7 +159,7 @@ adaptive-pid-mujoco-benchmark/
 ├── tests/
 │   └── test_study.py
 ├── results/                 # Original 400-run dataset; historical baseline
-└── results_revision/        # Revised 680-run experiment; current manuscript data
+└── results_revision/        # Revised 1,320-run experiment; current manuscript data
     ├── config.json
     ├── trials.csv
     ├── calibration_runs.csv
@@ -139,6 +167,8 @@ adaptive-pid-mujoco-benchmark/
     ├── supplementary_metrics.csv
     ├── sensitivity_kp_cap.csv
     ├── sensitivity_summary.csv
+    ├── sensitivity_heuristics.csv
+    ├── sensitivity_heuristics_summary.csv
     ├── trace_*.csv
     └── figures/
 ```
@@ -155,9 +185,9 @@ The original `results/` folder is retained for provenance and should not be conf
 
 ## Validation and limitations
 
-Automated checks cover the payload-derived integral limits, forward kinematics against MuJoCo, motor-gear/joint-torque conversion, fixed-equivalent-gain behavior, Kp-cap bounds, and deterministic paired execution.
+Automated checks cover the payload-derived integral limits, forward kinematics against MuJoCo, motor-gear/joint-torque conversion, fixed-equivalent-gain behavior, Kp/Kd bounds, configurable adaptation thresholds and windows, and deterministic paired execution.
 
-This is a simulation-only empirical study. The adaptation rule is heuristic; the experiments do not prove Lyapunov stability, real-world robustness, or superiority over advanced adaptive controllers that were not implemented as comparators. Confidence intervals reflect between-seed variation (initial conditions, sensor noise, and pulse-amplitude variation), not uncertainty in controller parameters or model structure.
+This is a simulation-only empirical study. The adaptation rule is heuristic; the experiments do not prove Lyapunov stability, real-world robustness, or superiority over advanced adaptive controllers that were not implemented as comparators. The one-factor-at-a-time sensitivity sweep quantifies local effects of the selected heuristic parameters over the tested ranges; parameter interactions and uncertainty in model structure remain outside this design. Confidence intervals reflect between-seed variation (initial conditions, sensor noise, and pulse-amplitude variation), not uncertainty in controller parameters or model structure.
 
 ## Research context and attribution
 
